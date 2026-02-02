@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+import rclpy
+from rclpy.node import Node
+
+import numpy as np
+from sensor_msgs.msg import LaserScan
+from ackermann_msgs.msg import AckermannDriveStamped, AckermannDrive
+from rclpy.qos import qos_profile_sensor_data
+
+
+class ReactiveFollowGap(Node):
+    """
+    Reactive Follow Gap node
+    """
+
+    def __init__(self):
+        super().__init__('reactive_node')
+
+        # Topics
+        lidarscan_topic = '/scan'
+        drive_topic = '/drive'
+
+        # ===== 튜닝 파라미터 =====
+        self.max_range = 0.5 
+        self.smooth_window = 3
+        self.bubble_radius = 45     
+        self.turn_angle_threshold = 0.35
+        self.straight_speed = 2
+        self.turn_speed = 0.5
+
+        # Subscribe to LiDAR (sensor QoS 권장)
+        self.scan_sub = self.create_subscription(
+            LaserScan,
+            lidarscan_topic,
+            self.lidar_callback,
+            qos_profile_sensor_data
+        )
+
+        # Publish drive
+        self.drive_pub = self.create_publisher(
+            AckermannDriveStamped,
+            drive_topic,
+            10
+        )
+
+    def preprocess_lidar(self, ranges):
+        """
+        1) nan/inf 처리
+        2) max_range로 clip
+        3) 이동평균 smoothing
+        """
+        proc_ranges = np.array(ranges, dtype=np.float32)
+
+        proc_ranges = np.nan_to_num(
+            proc_ranges,
+            nan=0.0,
+            posinf=self.max_range,
+            neginf=0.0
+        )
+
+        proc_ranges = np.clip(proc_ranges, 0.0, self.max_range)
+
+        w = int(self.smooth_window)
+        if w > 1:
+            kernel = np.ones(w, dtype=np.float32) / w
+            proc_ranges = np.convolve(proc_ranges, kernel, mode='same')
+
+        return proc_ranges
+
+    def find_max_gap(self, free_space_ranges):
+        """max gap의 (start, end) 인덱스 반환"""
+        is_free = free_space_ranges > 0.0
+
+        best_start = None
+        best_end = None
+        best_len = 0
+
+        i = 0
+        n = len(is_free)
+
+        while i < n:
+            if is_free[i]:
+                start = i
+                while i < n and is_free[i]:
+                    i += 1
+                end = i - 1
+                length = end - start + 1
+
+                if length > best_len:
+                    best_len = length
+                    best_start = start
+                    best_end = end
+            else:
+                i += 1
+
+        return best_start, best_end
+
+    def find_best_point(self, start_i, end_i, ranges):
+        """gap 안에서 가장 먼 점 선택"""
+        if start_i is None or end_i is None:
+            return None
+
+        gap = ranges[start_i:end_i + 1]
+        best_offset = int(np.argmax(gap))
+        return start_i + best_offset
+
+    def lidar_callback(self, data: LaserScan):
+        ranges = data.ranges
+        proc_ranges = self.preprocess_lidar(ranges)
+
+        # 1) closest point (0 제외)
+        safe_arr = np.where(proc_ranges > 0.0, proc_ranges, np.inf)
+        closest_i = int(np.argmin(safe_arr))
+
+        # 만약 전부 inf(=전부 0)면 예외 처리
+        if not np.isfinite(safe_arr[closest_i]):
+            drive_msg = AckermannDriveStamped()
+            drive_msg.drive = AckermannDrive()
+            drive_msg.drive.speed = 0.0
+            drive_msg.drive.steering_angle = 0.0
+            self.drive_pub.publish(drive_msg)
+            return
+
+        # 2) bubble 적용
+        free_space = proc_ranges.copy()
+        start = max(0, closest_i - self.bubble_radius)
+        end = min(len(free_space) - 1, closest_i + self.bubble_radius)
+        free_space[start:end + 1] = 0.0
+
+        # 3) max gap
+        start_i, end_i = self.find_max_gap(free_space)
+        if start_i is None or end_i is None:
+            drive_msg = AckermannDriveStamped()
+            drive_msg.drive = AckermannDrive()
+            drive_msg.drive.speed = 0.0
+            drive_msg.drive.steering_angle = 0.0
+            self.drive_pub.publish(drive_msg)
+            return
+
+        # 4) best point
+        best_i = self.find_best_point(start_i, end_i, free_space)
+        if best_i is None:
+            return
+
+        # 5) steering 계산
+        steering_angle = data.angle_min + best_i * data.angle_increment
+
+        # 6) 속도 결정
+        speed = self.turn_speed if abs(steering_angle) > self.turn_angle_threshold else self.straight_speed
+
+        drive_msg = AckermannDriveStamped()
+        drive_msg.drive = AckermannDrive()
+        drive_msg.drive.steering_angle = float(steering_angle)
+        drive_msg.drive.speed = float(speed)
+        self.drive_pub.publish(drive_msg)
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = ReactiveFollowGap()
+    rclpy.spin(node)
+    node.destroy_node()
+    rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main() 
